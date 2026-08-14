@@ -1,3 +1,5 @@
+#dashboard_earthquake.py
+
 import pandas as pd
 import os
 from dash import Dash, html, dcc, Input, Output, State, dash_table
