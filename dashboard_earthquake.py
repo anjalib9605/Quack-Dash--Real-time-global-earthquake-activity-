@@ -5,11 +5,10 @@ import os
 from dash import Dash, html, dcc, Input, Output, State, dash_table
 import dash_bootstrap_components as dbc
 from figure import create_figure
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from dotenv import load_dotenv
 from update_data import update_dataset
 from dash.exceptions import PreventUpdate
-from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 load_dotenv()
@@ -17,51 +16,53 @@ load_dotenv()
 DATABASE_URL = os.getenv("DATABASE_URL")
 
 # ==========================================================
-# Load Dataset
+# Database engine
 # ==========================================================
 
 engine = create_engine(DATABASE_URL)
 
-import time
+# ==========================================================
+# Lightweight metadata queries (run once, at startup)
+# ==========================================================
+# These replace the old load_data() that pulled all 544k+ rows into
+# memory. Layout only needs the date range and country list to build
+# the filter dropdowns — not the full dataset.
 
-@lru_cache(maxsize=1)
-def load_data():
+def get_date_bounds():
+    # text(...) wraps a raw SQL string so SQLAlchemy treats it as a
+    # single executable statement rather than trying to interpret it
+    # as a Python expression. .connect() opens a short-lived
+    # connection that closes automatically when the "with" block ends.
+    with engine.connect() as conn:
+        result = conn.execute(
+            text("SELECT MIN(date) AS min_date, MAX(date) AS max_date FROM earthquakes")
+        ).fetchone()
 
-    t0 = time.time()
+    return result.min_date, result.max_date
 
-    df = pd.read_sql(
-        """ SELECT
-        time,
-        date,
-        latitude,
-        longitude,
-        depth,
-        mag,
-        place,
-        country
-    FROM earthquakes""", engine
-    )
 
-    print(f"Read SQL in {time.time() - t0:.2f} sec")
+def get_country_list():
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT DISTINCT country FROM earthquakes ORDER BY country")
+        ).fetchall()
 
-    t1 = time.time()
+    countries = []
 
-    df["time"] = pd.to_datetime(df["time"])
-    df["date"] = pd.to_datetime(df["date"])
+    for row in rows:
+        countries.append(row.country)
 
-    print(f"Converted dates in {time.time() - t1:.2f} sec")
-
-    print(f"Total load time: {time.time() - t0:.2f} sec")
-
-    return df
+    return countries
 
 
 def get_last_updated():
 
-    latest = pd.read_sql(
-        "SELECT MAX(time) AS latest FROM earthquakes",
-        engine
-    )["latest"][0]
+    with engine.connect() as conn:
+        result = conn.execute(
+            text("SELECT MAX(time) AS latest FROM earthquakes")
+        ).fetchone()
+
+    latest = result.latest
 
     print("Latest from DB:", latest)
 
@@ -74,6 +75,54 @@ def get_last_updated():
     print("Converted:", latest)
 
     return latest.strftime("%d %b %Y • %I:%M %p IST")
+
+
+# ==========================================================
+# Filtered query — this is the function that replaces
+# load_data() + filter_data(). It does the WHERE clause in
+# Postgres instead of in pandas, so only matching rows ever
+# get pulled into memory.
+# ==========================================================
+
+def query_filtered(start_date, end_date, min_mag, region):
+
+    query = """
+        SELECT
+            time,
+            date,
+            latitude,
+            longitude,
+            depth,
+            mag,
+            place,
+            country
+        FROM earthquakes
+        WHERE date >= :start_date
+          AND date <= :end_date
+          AND mag >= :min_mag
+    """
+
+    # Named params (:start_date, :min_mag, etc.) get substituted
+    # safely by SQLAlchemy — this avoids string-formatting SQL
+    # directly, which would open the door to SQL injection since
+    # region/min_mag ultimately come from user-controlled dropdowns.
+    params = {
+        "start_date": start_date,
+        "end_date": end_date,
+        "min_mag": min_mag
+    }
+
+    if region != "ALL":
+        query += " AND country = :region"
+        params["region"] = region
+
+    df = pd.read_sql(text(query), engine, params=params)
+
+    df["time"] = pd.to_datetime(df["time"])
+    df["date"] = pd.to_datetime(df["date"])
+
+    return df
+
 
 # ==========================================================
 # Dash App
@@ -90,372 +139,350 @@ server = app.server
 # ==========================================================
 
 def serve_layout():
-  
-  df = load_data()
 
-  return dbc.Container(
+    min_date, max_date = get_date_bounds()
+    countries = get_country_list()
 
-    fluid=True,
+    return dbc.Container(
 
-    children=[
+        fluid=True,
 
-        dbc.Row(
+        children=[
 
-            [
+            dbc.Row(
 
-                dbc.Col(
-
-                    html.Div([
-
-                        html.H2(
-                            "Quack 🌍 Dash",
-                            style={
-                                "marginTop": "15px",
-                                "marginBottom": "5px"
-                            }
-                        ),
-
-                        html.P(
-                            "Real-time global earthquake activity | USGS data",
-                            style={
-                                "color": "#b0b0b0",
-                                "fontSize": "16px"
-                            }
-                        )
-
-                    ]),
-
-                    width=9
-
-                ),
-
-                dbc.Col(
-
-                    [
-
-                        dbc.Button(
-
-                            "🔄 Fetch Latest Data",
-
-                            id="refresh-data",
-
-                            color="primary",
-
-                            style={
-                                "marginTop": "20px",
-                                "width": "225px"
-                            }
-
-                        ),
-
-                        html.Div(
-
-                            f"🕒 Last Update: {get_last_updated()}",
-
-                            id="last-updated",
-
-                            style={
-                                "marginTop": "8px",
-                                "width": "225px",
-                                "textAlign": "right",
-                                "fontSize": "12px",
-                                "color": "#b0b0b0"
-                            }
-
-                        )
-
-                    ],
-
-                    width=3,
-
-                    style={
-                        "display": "flex",
-                        "flexDirection": "column",
-                        "alignItems": "flex-end"
-                    }
-
-                )
-
-            ],
-
-            align="center"
-
-        ),
-        dbc.Row(
-
-            dbc.Col(
-
-                html.Div(
-                    id="refresh-message",
-                    style={
-                        "marginBottom": "15px",
-                        "color": "#90ee90",
-                        "fontWeight": "bold"
-                    }
-                )
-
-            )
-
-        ),
-
-        dbc.Card(
-
-            dbc.CardBody(
-
-
-                dbc.Row([
+                [
 
                     dbc.Col(
 
-                      [
+                        html.Div([
 
-                          html.Label("Date Range"),
+                            html.H2(
+                                "Quack 🌍 Dash",
+                                style={
+                                    "marginTop": "15px",
+                                    "marginBottom": "5px"
+                                }
+                            ),
 
-                          dcc.DatePickerRange(
+                            html.P(
+                                "Real-time global earthquake activity | USGS data",
+                                style={
+                                    "color": "#b0b0b0",
+                                    "fontSize": "16px"
+                                }
+                            )
 
-                              id="date-range",
+                        ]),
 
-                              start_date=df["date"].min().date(),
+                        width=9
 
-                              end_date=df["date"].max().date(),
-
-                              display_format="DD MMM YYYY"
-
-                          )
-
-                      ],
-
-                      width=5
-
-                  ),
-
-                    dbc.Col([
-
-                        html.Label("Minimum Magnitude"),
-
-                        dcc.Dropdown(
-
-                            id="mag-filter",
-                            className="filter-dropdown",
-
-                            options=[
-
-                                {"label":"All","value":0},
-
-                                {"label":"4+","value":4},
-
-                                {"label":"5+","value":5},
-
-                                {"label":"6+","value":6},
-
-                                {"label":"7+","value":7},
-
-                                {"label":"8+","value":8}
-
-                            ],
-
-                            value=0,
-
-                            clearable=False
-
-                        )
-
-                    ], width=3),
+                    ),
 
                     dbc.Col(
 
-                      [
+                        [
 
-                          html.Label("Region"),
+                            dbc.Button(
 
-                          dcc.Dropdown(
+                                "🔄 Fetch Latest Data",
 
-                              id="region-filter",
-                              className="filter-dropdown",
+                                id="refresh-data",
 
-                              options=[
-                                {"label":"All","value":"ALL"}
-                            ] + [
-                                {"label":c,"value":c}
-                                for c in sorted(df["country"].unique())
-                            ],
+                                color="primary",
 
-                              value="ALL",
+                                style={
+                                    "marginTop": "20px",
+                                    "width": "225px"
+                                }
 
-                              clearable=False
+                            ),
 
-                          )
+                            html.Div(
 
-                      ],
+                                f"🕒 Last Update: {get_last_updated()}",
 
-                      width=3
+                                id="last-updated",
 
-                  ), 
+                                style={
+                                    "marginTop": "8px",
+                                    "width": "225px",
+                                    "textAlign": "right",
+                                    "fontSize": "12px",
+                                    "color": "#b0b0b0"
+                                }
 
-                ])
+                            )
+
+                        ],
+
+                        width=3,
+
+                        style={
+                            "display": "flex",
+                            "flexDirection": "column",
+                            "alignItems": "flex-end"
+                        }
+
+                    )
+
+                ],
+
+                align="center"
+
+            ),
+            dbc.Row(
+
+                dbc.Col(
+
+                    html.Div(
+                        id="refresh-message",
+                        style={
+                            "marginBottom": "15px",
+                            "color": "#90ee90",
+                            "fontWeight": "bold"
+                        }
+                    )
+
+                )
 
             ),
 
-            style={"marginBottom":"20px"}
+            dbc.Card(
 
-        ),
-        html.Div(
+                dbc.CardBody(
 
-            id="record-count",
 
-            style={
-                "marginBottom": "10px",
-                "marginLeft": "5px",
-                "fontSize": "15px",
-                "fontWeight": "600",
-                "color": "#d1d5db"
-            }
+                    dbc.Row([
+
+                        dbc.Col(
+
+                          [
+
+                              html.Label("Date Range"),
+
+                              dcc.DatePickerRange(
+
+                                  id="date-range",
+
+                                  start_date=min_date,
+
+                                  end_date=max_date,
+
+                                  display_format="DD MMM YYYY"
+
+                              )
+
+                          ],
+
+                          width=5
+
+                      ),
+
+                        dbc.Col([
+
+                            html.Label("Minimum Magnitude"),
+
+                            dcc.Dropdown(
+
+                                id="mag-filter",
+                                className="filter-dropdown",
+
+                                options=[
+
+                                    {"label":"All","value":0},
+
+                                    {"label":"4+","value":4},
+
+                                    {"label":"5+","value":5},
+
+                                    {"label":"6+","value":6},
+
+                                    {"label":"7+","value":7},
+
+                                    {"label":"8+","value":8}
+
+                                ],
+
+                                value=0,
+
+                                clearable=False
+
+                            )
+
+                        ], width=3),
+
+                        dbc.Col(
+
+                          [
+
+                              html.Label("Region"),
+
+                              dcc.Dropdown(
+
+                                  id="region-filter",
+                                  className="filter-dropdown",
+
+                                  options=[
+                                    {"label":"All","value":"ALL"}
+                                ] + [
+                                    {"label":c,"value":c}
+                                    for c in countries
+                                ],
+
+                                  value="ALL",
+
+                                  clearable=False
+
+                              )
+
+                          ],
+
+                          width=3
+
+                      ), 
+
+                    ])
+
+                ),
+
+                style={"marginBottom":"20px"}
+
+            ),
+            html.Div(
+
+                id="record-count",
+
+                style={
+                    "marginBottom": "10px",
+                    "marginLeft": "5px",
+                    "fontSize": "15px",
+                    "fontWeight": "600",
+                    "color": "#d1d5db"
+                }
+
+            ),
+
+            dbc.Card(
+
+              dbc.CardBody(
+
+                  dcc.Graph(
+                      clickData=None,
+
+                      id="earthquake-graph",
+
+                      style={"height":"70vh"},
+
+                      config={
+
+                          "displaylogo":False,
+
+                          "scrollZoom":True,
+
+                          "responsive":True,
+
+                          "doubleClick":"reset"
+
+                      }
+
+                  )
+
+              ),
+
+              style={"marginBottom":"15px"}
+
+          ),
+          dbc.Card(
+
+            dbc.CardBody([
+
+                html.H4("Selected Day"),
+
+                html.H5(
+                    "Click a point on the graph",
+                    id="selected-date"
+                ),
+
+                html.H6(
+                    "",
+                    id="selected-summary"
+                )
+
+            ]),
+
+            style={"marginBottom":"15px"}
 
         ),
 
         dbc.Card(
 
-          dbc.CardBody(
+          dbc.CardBody([
 
-              dcc.Graph(
-                  clickData=None,
+              dash_table.DataTable(
 
-                  id="earthquake-graph",
+                  id="earthquake-table",
 
-                  style={"height":"70vh"},
+                  columns=[
 
-                  config={
+                      {"name":"Time","id":"time"},
 
-                      "displaylogo":False,
+                      {"name":"Place","id":"place"},
 
-                      "scrollZoom":True,
+                      {"name":"Magnitude","id":"mag"},
 
-                      "responsive":True,
+                      {"name":"Depth (km)","id":"depth"},
 
-                      "doubleClick":"reset"
+                      {"name":"Latitude","id":"latitude"},
+
+                      {"name":"Longitude","id":"longitude"}
+
+                  ],
+
+                  data=[],
+
+                  page_size=12,
+
+                  sort_action="native",
+
+                  style_table={
+
+                      "overflowX":"auto"
+
+                  },
+
+                  style_header={
+
+                      "backgroundColor":"#2c2c2c",
+
+                      "color":"white",
+
+                      "fontWeight":"bold"
+
+                  },
+
+                  style_cell={
+
+                      "backgroundColor":"#1e1e1e",
+
+                      "color":"white",
+
+                      "textAlign":"left"
 
                   }
 
               )
 
-          ),
+          ])
 
-          style={"marginBottom":"15px"}
+      )
 
-      ),
-      dbc.Card(
+        ]
 
-        dbc.CardBody([
-
-            html.H4("Selected Day"),
-
-            html.H5(
-                "Click a point on the graph",
-                id="selected-date"
-            ),
-
-            html.H6(
-                "",
-                id="selected-summary"
-            )
-
-        ]),
-
-        style={"marginBottom":"15px"}
-
-    ),
-
-    dbc.Card(
-
-      dbc.CardBody([
-
-          dash_table.DataTable(
-
-              id="earthquake-table",
-
-              columns=[
-
-                  {"name":"Time","id":"time"},
-
-                  {"name":"Place","id":"place"},
-
-                  {"name":"Magnitude","id":"mag"},
-
-                  {"name":"Depth (km)","id":"depth"},
-
-                  {"name":"Latitude","id":"latitude"},
-
-                  {"name":"Longitude","id":"longitude"}
-
-              ],
-
-              data=[],
-
-              page_size=12,
-
-              sort_action="native",
-
-              style_table={
-
-                  "overflowX":"auto"
-
-              },
-
-              style_header={
-
-                  "backgroundColor":"#2c2c2c",
-
-                  "color":"white",
-
-                  "fontWeight":"bold"
-
-              },
-
-              style_cell={
-
-                  "backgroundColor":"#1e1e1e",
-
-                  "color":"white",
-
-                  "textAlign":"left"
-
-              }
-
-          )
-
-      ])
-
-  )
-
-    ]
-
-)
+    )
 
 app.layout = serve_layout
 
-
-def filter_data(df, start_date, end_date, min_mag, region):
-
-    filtered = df.copy()
-
-    start_date = pd.to_datetime(start_date)
-    end_date = pd.to_datetime(end_date)
-
-    filtered = filtered[
-        (filtered["date"] >= start_date) &
-        (filtered["date"] <= end_date)
-    ]
-
-    filtered = filtered[
-        filtered["mag"] >= min_mag
-    ]
-
-    if region != "ALL":
-        filtered = filtered[
-            filtered["country"] == region
-        ]
-
-    return filtered
 
 @app.callback(
 
@@ -474,15 +501,7 @@ def update_graph(start_date, end_date, min_mag, region):
     if start_date is None or end_date is None:
         raise PreventUpdate
 
-    df = load_data()
-
-    filtered = filter_data(
-        df,
-        start_date,
-        end_date,
-        min_mag,
-        region
-    )
+    filtered = query_filtered(start_date, end_date, min_mag, region)
 
     count_text = f"📊 Showing {len(filtered):,} earthquakes"
 
@@ -513,29 +532,20 @@ def update_table(start_date, end_date, min_mag, region, clickData):
             "",
             []
         )
-    
-    df = load_data()
 
-    # Apply the same filters as the graph
-    filtered = filter_data(
-        df,
-        start_date,
-        end_date,
+    selected_date = pd.to_datetime(
+        clickData["points"][0]["x"]
+    ).floor("D")
+
+    # Instead of loading the whole filtered set and then slicing out
+    # one day in pandas, narrow start_date/end_date to that single day
+    # up front — Postgres only ever returns rows for that one date.
+    selected = query_filtered(
+        selected_date.strftime("%Y-%m-%d"),
+        selected_date.strftime("%Y-%m-%d"),
         min_mag,
         region
     )
-
-    selected_date = pd.to_datetime(
-
-        clickData["points"][0]["x"]
-
-    ).floor("D")
-
-    selected = filtered[
-
-        filtered["date"] == selected_date
-
-    ].copy()
 
     if selected.empty:
         return (
@@ -589,20 +599,11 @@ def refresh_database(n):
 
         inserted = update_dataset()
 
-        latest = pd.read_sql(
-            "SELECT MAX(time) AS latest FROM earthquakes",
-            engine
-        )
-
-        print(latest)
-
         if inserted == 0:
             return (
                 "ℹ No new earthquakes found.",
                 f"🕒Last Update: {get_last_updated()}"
             )
-
-        load_data.cache_clear()
 
         return (
             f"✔ Added {inserted} new earthquake(s). Refresh the page to view them.",
