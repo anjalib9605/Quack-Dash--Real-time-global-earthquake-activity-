@@ -1,20 +1,18 @@
+#figure.py
 import plotly.express as px
 import pandas as pd
 
 # ==========================================================
 # Figure Builder
 # ==========================================================
+# `data` is now expected to already be aggregated - one row per
+# date, with an "Earthquake Count" column - since dashboard_earthquake.py's
+# query_daily_counts() does the GROUP BY in SQL instead of pandas.
+# The .groupby("date").size() step that used to happen here is gone,
+# because it required the full, ungrouped, per-earthquake rows in
+# memory to do that grouping - which was the actual memory cost.
 
-def create_figure(data):
-
-    daily = (
-        data.groupby("date")
-            .size()
-            .reset_index(name="Earthquake Count")
-    )
-
-    latest = daily["date"].max()
-    start = latest - pd.Timedelta(days=30)
+def create_figure(daily):
 
     fig = px.line(
       daily,

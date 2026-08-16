@@ -125,6 +125,56 @@ def query_filtered(start_date, end_date, min_mag, region):
 
 
 # ==========================================================
+# Aggregated query for the graph only. create_figure() only
+# ever needed a count of earthquakes per day — it never used
+# latitude, longitude, place, or country. Pulling those columns
+# for every one of 545k+ rows just to throw them away in a
+# pandas .groupby() was the actual memory cost. This does the
+# COUNT(*) and GROUP BY in Postgres instead, so for a broad
+# filter (e.g. "All" magnitude, full date range) we get back
+# roughly one row per calendar day since 1930 — tens of
+# thousands of rows, not hundreds of thousands.
+# ==========================================================
+
+def query_daily_counts(start_date, end_date, min_mag, region):
+
+    query = """
+        SELECT
+            date,
+            COUNT(*) AS quake_count
+        FROM earthquakes
+        WHERE date >= :start_date
+          AND date <= :end_date
+          AND mag >= :min_mag
+    """
+
+    params = {
+        "start_date": start_date,
+        "end_date": end_date,
+        "min_mag": min_mag
+    }
+
+    if region != "ALL":
+        query += " AND country = :region"
+        params["region"] = region
+
+    # GROUP BY / ORDER BY go after the optional region clause is
+    # appended, since the WHERE clause has to be complete first.
+    query += " GROUP BY date ORDER BY date"
+
+    daily = pd.read_sql(text(query), engine, params=params)
+
+    daily["date"] = pd.to_datetime(daily["date"])
+
+    # Match the column name create_figure() already expects, so
+    # figure.py doesn't need to know whether the count came from
+    # pandas or SQL.
+    daily = daily.rename(columns={"quake_count": "Earthquake Count"})
+
+    return daily
+
+
+# ==========================================================
 # Dash App
 # ==========================================================
 
@@ -304,7 +354,7 @@ def serve_layout():
 
                                 ],
 
-                                value=0,
+                                value=6,
 
                                 clearable=False
 
@@ -501,11 +551,15 @@ def update_graph(start_date, end_date, min_mag, region):
     if start_date is None or end_date is None:
         raise PreventUpdate
 
-    filtered = query_filtered(start_date, end_date, min_mag, region)
+    daily = query_daily_counts(start_date, end_date, min_mag, region)
 
-    count_text = f"📊 Showing {len(filtered):,} earthquakes"
+    # Total earthquake count is just the sum of the per-day counts —
+    # this avoids running a second, separate COUNT(*) query.
+    total_count = daily["Earthquake Count"].sum()
 
-    return create_figure(filtered), count_text
+    count_text = f"📊 Showing {total_count:,} earthquakes"
+
+    return create_figure(daily), count_text
 
 
 @app.callback(
