@@ -19,7 +19,15 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 # Database engine
 # ==========================================================
 
-engine = create_engine(DATABASE_URL)
+#pool_pre_ping=True tests a connection before using it, and replaces it if it's dead.
+#pool_recycle=300 replaces any connection older than 300 seconds (5 minutes).
+
+engine = create_engine(
+    DATABASE_URL,
+    pool_pre_ping=True,
+    pool_recycle=300
+)
+
 
 # ==========================================================
 # Lightweight metadata queries (run once, at startup)

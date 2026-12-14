@@ -1,16 +1,18 @@
 #update_data.py
 
+import truststore
+truststore.inject_into_ssl()
+
 import requests, os
 import pandas as pd
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import pycountry
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text, bindparam
 from dotenv import load_dotenv
 
 load_dotenv()
 
 DATABASE_URL = os.getenv("DATABASE_URL")
-print("Updater DB:", DATABASE_URL[:40])
 # ==========================================================
 # Load & Update Dataset
 # ==========================================================
@@ -86,9 +88,85 @@ def get_country(place):
       return "Other"
 
 
+def fetch_window(window_start, window_end):
+    """Download every event between two times and return the raw list."""
+
+    params = {
+        "format": "geojson",
+        "starttime": window_start.isoformat(timespec="milliseconds"),
+        "endtime": window_end.isoformat(timespec="milliseconds"),
+        "orderby": "time-asc"
+    }
+
+    response = requests.get(
+        "https://earthquake.usgs.gov/fdsnws/event/1/query",
+        params=params,
+        timeout=60
+    )
+
+    print("  HTTP status:", response.status_code)
+
+    if response.status_code != 200:
+        print("  USGS says:", response.text[:500])
+
+    response.raise_for_status()
+
+    return response.json()["features"]
+
+
+def build_dataframe(features):
+    """Turn USGS features into rows that match the earthquakes table."""
+
+    rows = []
+
+    for feature in features:
+
+        p = feature["properties"]
+        g = feature["geometry"]
+
+        rows.append({
+            "time": pd.to_datetime(p["time"], unit="ms"),
+            "latitude": g["coordinates"][1],
+            "longitude": g["coordinates"][0],
+            "depth": g["coordinates"][2],
+            "mag": p.get("mag"),
+            "magType": p.get("magType"),
+            "nst": p.get("nst"),
+            "gap": p.get("gap"),
+            "dmin": p.get("dmin"),
+            "rms": p.get("rms"),
+            "net": p.get("net"),
+            "id": feature.get("id"),
+            "updated": pd.to_datetime(p["updated"], unit="ms"),
+            "place": p.get("place"),
+            "type": p.get("type"),
+            "horizontalError": p.get("horizontalError"),
+            "depthError": p.get("depthError"),
+            "magError": p.get("magError"),
+            "magNst": p.get("magNst"),
+            "status": p.get("status"),
+            "locationSource": p.get("net"),
+            "magSource": p.get("net")
+        })
+
+    new_df = pd.DataFrame(rows)
+
+    # Extra columns
+    new_df["date"] = new_df["time"].dt.normalize()
+
+    countries = []
+
+    for place in new_df["place"]:
+        countries.append(get_country(place))
+
+    new_df["country"] = countries
+
+    return new_df
+
+
 def update_dataset():
 
-    engine = create_engine(DATABASE_URL)
+    engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_recycle=300)
 
     # Get latest earthquake time from PostgreSQL
     latest_time = pd.read_sql(
@@ -98,109 +176,69 @@ def update_dataset():
 
     latest_time = pd.to_datetime(latest_time).tz_localize(None)
 
+    # USGS times are UTC, so "now" must be UTC too
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    window_start = latest_time + timedelta(milliseconds=1)
+    total_inserted = 0
+
     print(f"Checking for earthquakes after {latest_time}")
 
-    start_time = (
-        latest_time + timedelta(seconds=1)
-    ).strftime("%Y-%m-%dT%H:%M:%S")
+    # One request per 2 weeks, oldest first
+    while window_start < now:
 
-    url = (
-        "https://earthquake.usgs.gov/fdsnws/event/1/query"
-        f"?format=geojson"
-        f"&starttime={start_time}"
-    )
+        next_start = min(window_start + timedelta(days=14), now)
 
-    try:
+        # End 1 ms early so two windows never share an event
+        window_end = next_start - timedelta(milliseconds=1)
 
-        response = requests.get(url, timeout=20)
-        response.raise_for_status()
+        print(f"Window: {window_start} -> {window_end}")
 
-        data = response.json()
+        features = fetch_window(window_start, window_end)
 
-        if not data["features"]:
-            print("No new earthquakes found.")
-            return 0
+        print("  Events downloaded:", len(features))
 
-        print(f"Found {len(data['features'])} new earthquakes.")
+        if features:
 
-        rows = []
+            new_df = build_dataframe(features)
 
-        for feature in data["features"]:
+            # Which of these IDs are already in the database?
+            id_query = text(
+                "SELECT id FROM earthquakes WHERE id IN :ids"
+            ).bindparams(bindparam("ids", expanding=True))
 
-            p = feature["properties"]
-            g = feature["geometry"]
+            existing = pd.read_sql(
+                id_query,
+                engine,
+                params={"ids": new_df["id"].tolist()}
+            )
 
-            rows.append({
+            print("  Already saved:", len(existing))
 
-                "time": pd.to_datetime(p["time"], unit="ms").tz_localize(None),
+            # Keep only the rows whose ID is NOT already saved
+            new_df = new_df[~new_df["id"].isin(existing["id"])]
 
-                "latitude": g["coordinates"][1],
-                "longitude": g["coordinates"][0],
-                "depth": g["coordinates"][2],
+            print("  New rows to insert:", len(new_df))
 
-                "mag": p.get("mag"),
-                "magType": p.get("magType"),
+            if not new_df.empty:
 
-                "nst": p.get("nst"),
-                "gap": p.get("gap"),
-                "dmin": p.get("dmin"),
-                "rms": p.get("rms"),
+                new_df.to_sql(
+                    "earthquakes",
+                    engine,
+                    if_exists="append",
+                    index=False
+                )
 
-                "net": p.get("net"),
-                "id": feature.get("id"),
+                total_inserted += len(new_df)
 
-                "updated": pd.to_datetime(
-                    p["updated"], unit="ms"
-                ).tz_localize(None),
+            print("  Total inserted so far:", total_inserted)
 
-                "place": p.get("place"),
-                "type": p.get("type"),
+        window_start = next_start
 
-                "horizontalError": p.get("horizontalError"),
-                "depthError": p.get("depthError"),
-                "magError": p.get("magError"),
-                "magNst": p.get("magNst"),
+    print(f"Done. Inserted {total_inserted} new earthquakes.")
 
-                "status": p.get("status"),
-                "locationSource": p.get("net"),
-                "magSource": p.get("net")
+    return total_inserted
 
-            })
-
-        new_df = pd.DataFrame(rows)
-
-        # Extra columns
-        new_df["date"] = new_df["time"].dt.normalize()
-        new_df["country"] = new_df["place"].apply(get_country)
-
-        # Extra safety against duplicates
-        # existing_ids = pd.read_sql(
-        #     "SELECT id FROM earthquakes",
-        #     engine
-        # )
-
-        # new_df = new_df[
-        #     ~new_df["id"].isin(existing_ids["id"])
-        # ]
-
-        if new_df.empty:
-
-            print("No unique earthquakes to insert.")
-            return
-
-        new_df.to_sql(
-            "earthquakes",
-            engine,
-            if_exists="append",
-            index=False
-        )
-        print(f"Inserted {len(new_df)} new earthquakes.")
-        return len(new_df)
-
-    except Exception as e:
-
-        print("Could not update database.")
-        print(e)
 
 if __name__ == "__main__":
     update_dataset()
